@@ -1,7 +1,6 @@
-import { createConnection } from 'node:net'
 import { randomUUID } from 'node:crypto'
 import {
-  findTransport,
+  findLocalRuntimeTransport,
   type RuntimeMetadata
 } from '../../../shared/remote-runtime/bootstrap/runtime-bootstrap'
 import type {
@@ -20,6 +19,7 @@ import { MAX_TIMER_DELAY_MS, isSafeTimerDelayMs } from '../../../shared/concurre
 import { runtimeAccessDeniedError } from './runtime-access-denied'
 import { MAX_LOCAL_RUNTIME_RPC_MESSAGE_BYTES } from '../../../shared/remote-runtime/rpc/local-runtime-rpc-limits'
 import { daemonSocketDirIsTrusted } from '../../../main/daemon/endpoint/publication/daemon-socket-endpoint-path'
+import { connectLocalRuntime } from '../../../shared/remote-runtime/rpc/local-runtime-connection'
 
 // Agents read these; a blip must not send them to `orca open`, which raises the window.
 const TRANSIENT_DISCONNECT_NEXT_STEPS = [
@@ -48,7 +48,7 @@ export async function sendRequest<TResult>(
     )
   }
   return await new Promise((resolve, reject) => {
-    const transport = findTransport(metadata, 'unix', 'named-pipe')
+    const transport = findLocalRuntimeTransport(metadata)
     if (!transport) {
       reject(
         new RuntimeClientError(
@@ -68,7 +68,12 @@ export async function sendRequest<TResult>(
       )
       return
     }
-    const socket = createConnection(transport.endpoint)
+    const socket = connectLocalRuntime(metadata, {
+      onConnect: () => onConnect(),
+      onData: (chunk) => onData(chunk),
+      onError: (error) => onError(error),
+      onClose: () => onClose()
+    })
     let lineSegments: string[] = []
     let settled = false
     const requestId = randomUUID()
@@ -111,8 +116,7 @@ export async function sendRequest<TResult>(
       }
     }
 
-    socket.setEncoding('utf8')
-    socket.once('error', (error) => {
+    const onError = (error: Error): void => {
       finish({
         ok: false,
         // Access denial does not establish that the app is dead.
@@ -124,9 +128,9 @@ export async function sendRequest<TResult>(
             { nextSteps: TRANSIENT_DISCONNECT_NEXT_STEPS }
           )
       })
-    })
+    }
     // A clean close without a terminal frame must reject rather than wait for the timeout.
-    socket.once('close', () => {
+    const onClose = (): void => {
       finish({
         ok: false,
         error: new RuntimeClientError(
@@ -135,8 +139,8 @@ export async function sendRequest<TResult>(
           { nextSteps: TRANSIENT_DISCONNECT_NEXT_STEPS }
         )
       })
-    })
-    socket.on('data', (chunk: string) => {
+    }
+    const onData = (chunk: string): void => {
       let cursor = 0
       while (cursor < chunk.length && !settled) {
         const newlineIndex = chunk.indexOf('\n', cursor)
@@ -234,7 +238,7 @@ export async function sendRequest<TResult>(
         finish({ ok: true, response })
         return
       }
-    })
+    }
     const send = (id: string, requestedMethod: string, requestedParams: unknown): void => {
       try {
         // The status pre-request carries no orchestration fields: it must not read as the request.
@@ -267,12 +271,12 @@ export async function sendRequest<TResult>(
         finish({ ok: false, error: error instanceof Error ? error : new Error(String(error)) })
       }
     }
-    socket.on('connect', () => {
+    const onConnect = (): void => {
       send(
         statusRequestId ?? requestId,
         statusRequestId ? 'status.get' : method,
         statusRequestId ? undefined : params
       )
-    })
+    }
   })
 }

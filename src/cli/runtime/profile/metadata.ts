@@ -2,7 +2,7 @@ import { homedir } from 'node:os'
 import { join } from 'node:path'
 import { readFileSync, statSync } from 'node:fs'
 import {
-  findTransport,
+  findLocalRuntimeTransport,
   getRuntimeMetadataPath,
   type RuntimeMetadata
 } from '../../../shared/remote-runtime/bootstrap/runtime-bootstrap'
@@ -13,7 +13,7 @@ export function readMetadata(userDataPath: string): RuntimeMetadata {
   const metadataPath = getRuntimeMetadataPath(userDataPath)
   try {
     const metadata = JSON.parse(readFileSync(metadataPath, 'utf8')) as RuntimeMetadata | null
-    if (!metadata || !findTransport(metadata, 'unix', 'named-pipe') || !metadata.authToken) {
+    if (!metadata || !findLocalRuntimeTransport(metadata) || !metadata.authToken) {
       throw new RuntimeClientError(
         'runtime_unavailable',
         `Orca runtime metadata is incomplete at ${metadataPath}`

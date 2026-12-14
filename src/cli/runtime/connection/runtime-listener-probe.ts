@@ -1,8 +1,11 @@
-import { createConnection } from 'node:net'
 import {
-  findTransport,
+  findLocalRuntimeTransport,
   type RuntimeMetadata
 } from '../../../shared/remote-runtime/bootstrap/runtime-bootstrap'
+import {
+  connectLocalRuntime,
+  type LocalRuntimeConnection
+} from '../../../shared/remote-runtime/rpc/local-runtime-connection'
 
 export const RUNTIME_LISTENER_PROBE_TIMEOUT_MS = 250
 
@@ -17,14 +20,14 @@ export function probeRuntimeListener(
   metadata: RuntimeMetadata,
   timeoutMs: number = RUNTIME_LISTENER_PROBE_TIMEOUT_MS
 ): Promise<RuntimeListenerProbe> {
-  const transport = findTransport(metadata, 'unix', 'named-pipe')
+  const transport = findLocalRuntimeTransport(metadata)
   const endpoint = transport?.endpoint
   // Invalid endpoints can throw or be interpreted as unrelated TCP ports.
   if (typeof endpoint !== 'string' || endpoint.trim().length === 0) {
     return Promise.resolve('not-listening')
   }
   return new Promise((resolve) => {
-    const socket = createConnection(endpoint)
+    let socket: LocalRuntimeConnection | undefined
     let settled = false
     const settle = (result: RuntimeListenerProbe): void => {
       if (settled) {
@@ -32,15 +35,21 @@ export function probeRuntimeListener(
       }
       settled = true
       clearTimeout(timer)
-      socket.destroy()
+      socket?.destroy()
       resolve(result)
     }
     // A timeout cannot prove the profile is free; bound the wait on the launch path.
     const timer = setTimeout(() => settle('unproven'), timeoutMs)
-    socket.once('connect', () => settle('accepting'))
-    // A socket destroyed mid-connect may emit another error; keep its listener installed.
-    socket.on('error', (error: NodeJS.ErrnoException) => {
-      settle(NOT_LISTENING_CODES.has(error.code ?? '') ? 'not-listening' : 'unproven')
-    })
+    try {
+      socket = connectLocalRuntime(metadata, {
+        onConnect: () => settle('accepting'),
+        onData: () => {},
+        onClose: () => settle('unproven'),
+        onError: (error: NodeJS.ErrnoException) =>
+          settle(NOT_LISTENING_CODES.has(error.code ?? '') ? 'not-listening' : 'unproven')
+      })
+    } catch {
+      settle('unproven')
+    }
   })
 }

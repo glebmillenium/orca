@@ -94,6 +94,22 @@ export class RuntimeRpcLifecycle extends RuntimeRpcWebSocketDispatch {
     const activeTransports: RpcTransport[] = [socketTransport]
     const transportsMeta: RuntimeTransportMetadata[] = [transportMeta]
 
+    const tcpTransport = new UnixSocketTransport({
+      kind: 'tcp',
+      endpoint: '127.0.0.1:0',
+      keepaliveIntervalMs: this.keepaliveIntervalMs,
+      allowStreaming: isBrowserEngineSidecarLaunch()
+    })
+    tcpTransport.onMessage((msg, reply, context) => this.dispatchUnixMessage(msg, reply, context))
+    try {
+      await tcpTransport.start()
+    } catch (error) {
+      await socketTransport.stop().catch(() => {})
+      throw error
+    }
+    activeTransports.push(tcpTransport)
+    transportsMeta.push(tcpTransport.metadata)
+
     // Per-device tokens/E2EE avoid React Native's inability to pin self-signed TLS certificates.
     if (this.enableWebSocket) {
       // Flush deferred lastSeen before replacement registry reads disk.
@@ -137,7 +153,7 @@ export class RuntimeRpcLifecycle extends RuntimeRpcWebSocketDispatch {
           this.mobileSocketWiring?.dispose()
           this.mobileSocketWiring = null
           if (error instanceof PinnedPortUnavailableError) {
-            await socketTransport.stop().catch(() => {})
+            await Promise.all(activeTransports.map((transport) => transport.stop().catch(() => {})))
             throw error
           }
         }

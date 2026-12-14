@@ -1,4 +1,4 @@
-// Local Unix socket/named pipe RPC: NDJSON, 1-MB frames, 32 connections, Unix mode 0600 and 30s idle timeout suspended during dispatch.
+// Local socket RPC (Unix/named pipe/loopback TCP): NDJSON, 1-MB frames and 30s idle timeout suspended during dispatch.
 // Own per-connection cancellation and opt-in long-poll keepalives (design §3.1).
 import { createServer, type Server, type Socket } from 'node:net'
 import { Buffer } from 'node:buffer'
@@ -6,6 +6,10 @@ import { chmodSync, existsSync, rmSync } from 'node:fs'
 import type { RpcMessageContext, RpcTransport } from '../transport'
 import type { RpcBinarySender } from './rpc-binary-sender'
 import { MAX_LOCAL_RUNTIME_RPC_MESSAGE_BYTES } from '../../../../shared/remote-runtime/rpc/local-runtime-rpc-limits'
+import {
+  parseLoopbackRuntimeEndpoint,
+  type RuntimeTransportMetadata
+} from '../../../../shared/remote-runtime/bootstrap/runtime-bootstrap'
 
 const RUNTIME_RPC_SOCKET_IDLE_TIMEOUT_MS = 30_000
 // Drop non-critical streaming binary frames when the local socket buffer backs up.
@@ -18,7 +22,7 @@ const DEFAULT_KEEPALIVE_INTERVAL_MS = 10_000
 
 export type UnixSocketTransportOptions = {
   endpoint: string
-  kind: 'unix' | 'named-pipe'
+  kind: 'unix' | 'named-pipe' | 'tcp'
   // Keepalive writes reset host and supporting-client idle timers; tests shorten the 10s interval.
   keepaliveIntervalMs?: number
   // Only browser-engine sidecars accept local NDJSON+base64 screencast streams.
@@ -32,8 +36,8 @@ type MessageHandler = (
 ) => void | Promise<void>
 
 export class UnixSocketTransport implements RpcTransport {
-  private readonly endpoint: string
-  private readonly kind: 'unix' | 'named-pipe'
+  private endpoint: string
+  private readonly kind: 'unix' | 'named-pipe' | 'tcp'
   private readonly keepaliveIntervalMs: number
   private readonly allowStreaming: boolean
   private server: Server | null = null
@@ -52,6 +56,10 @@ export class UnixSocketTransport implements RpcTransport {
     this.messageHandler = handler
   }
 
+  get metadata(): RuntimeTransportMetadata {
+    return { kind: this.kind, endpoint: this.endpoint }
+  }
+
   async start(): Promise<void> {
     if (this.server) {
       return
@@ -61,6 +69,8 @@ export class UnixSocketTransport implements RpcTransport {
       rmSync(this.endpoint, { force: true })
     }
 
+    const listenOptions =
+      this.kind === 'tcp' ? parseLoopbackRuntimeEndpoint(this.endpoint, true) : this.endpoint
     const server = createServer((socket) => {
       this.handleConnection(socket)
     })
@@ -68,11 +78,18 @@ export class UnixSocketTransport implements RpcTransport {
 
     await new Promise<void>((resolve, reject) => {
       server.once('error', reject)
-      server.listen(this.endpoint, () => {
+      server.listen(listenOptions, () => {
         server.off('error', reject)
         resolve()
       })
     })
+
+    if (this.kind === 'tcp') {
+      const address = server.address()
+      if (address && typeof address === 'object') {
+        this.endpoint = `127.0.0.1:${address.port}`
+      }
+    }
 
     if (this.kind === 'unix') {
       chmodSync(this.endpoint, 0o600)
@@ -108,7 +125,7 @@ export class UnixSocketTransport implements RpcTransport {
 
   private handleConnection(socket: Socket): void {
     this.activeSockets.add(socket)
-    const connectionId = `unix-${++this.nextConnectionSeq}`
+    const connectionId = `${this.kind}-${++this.nextConnectionSeq}`
     let buffer = ''
     let retainedBytes = 0
     let oversized = false
