@@ -1,15 +1,15 @@
 import { Buffer } from 'node:buffer'
 import { randomUUID } from 'node:crypto'
-import { createConnection } from 'node:net'
 import { z } from 'zod'
 import { lazyZodSchema } from '../../../shared/schema/lazy-zod-schema'
 import {
-  findTransport,
+  findLocalRuntimeTransport,
   type RuntimeMetadata
 } from '../../../shared/remote-runtime/bootstrap/runtime-bootstrap'
 import { BROWSER_UNAVAILABLE_ERROR_CODE } from '../../../shared/remote-runtime/session-graph/runtime-session-contracts'
 import { BrowserError } from '../../browser/browser-error'
 import { daemonSocketDirIsTrustedAsync } from '../../daemon/endpoint/publication/daemon-socket-endpoint-path'
+import { connectLocalRuntime } from '#shared/remote-runtime/rpc/local-runtime-connection'
 const SIDECAR_MAX_RESPONSE_BYTES = 64 * 1024 * 1024
 
 const RuntimeResponse = lazyZodSchema(() =>
@@ -29,8 +29,8 @@ function sidecarTransportError(message: string): BrowserError {
   return new BrowserError(BROWSER_UNAVAILABLE_ERROR_CODE, message, { reason: 'transport' })
 }
 
-async function resolveTrustedSidecarEndpoint(metadata: RuntimeMetadata): Promise<string> {
-  const transport = findTransport(metadata, 'unix', 'named-pipe')
+async function assertTrustedSidecarTransport(metadata: RuntimeMetadata): Promise<void> {
+  const transport = findLocalRuntimeTransport(metadata)
   if (!transport) {
     throw new BrowserError(
       BROWSER_UNAVAILABLE_ERROR_CODE,
@@ -44,7 +44,6 @@ async function resolveTrustedSidecarEndpoint(metadata: RuntimeMetadata): Promise
       'Electron browser sidecar socket directory is not private to this user.'
     )
   }
-  return transport.endpoint
 }
 
 export async function sendOrcadSidecarRequest(
@@ -53,9 +52,9 @@ export async function sendOrcadSidecarRequest(
   params: unknown,
   timeoutMs = 90_000
 ): Promise<unknown> {
-  const endpoint = await resolveTrustedSidecarEndpoint(metadata)
+  await assertTrustedSidecarTransport(metadata)
   return await new Promise((resolve, reject) => {
-    const socket = createConnection(endpoint)
+    const socket = connectLocalRuntime(metadata, { onConnect, onData, onError, onClose })
     const requestId = randomUUID()
     let buffer = ''
     let retainedBytes = 0
@@ -78,14 +77,13 @@ export async function sendOrcadSidecarRequest(
       finish(new BrowserError('browser_timeout', 'Electron browser sidecar request timed out.'))
     }, timeoutMs)
     timer.unref?.()
-    socket.setEncoding('utf8')
-    socket.once('error', () => {
+    function onError(): void {
       finish(sidecarTransportError('Could not connect to Electron browser sidecar.'))
-    })
-    socket.once('close', () => {
+    }
+    function onClose(): void {
       finish(sidecarTransportError('Electron browser sidecar closed before responding.'))
-    })
-    socket.on('data', (chunk: string) => {
+    }
+    function onData(chunk: string): void {
       buffer += chunk
       retainedBytes += Buffer.byteLength(chunk, 'utf8')
       if (retainedBytes > SIDECAR_MAX_RESPONSE_BYTES) {
@@ -136,8 +134,8 @@ export async function sendOrcadSidecarRequest(
         }
         finish(null, parsed.data.result)
       }
-    })
-    socket.on('connect', () => {
+    }
+    function onConnect(): void {
       socket.write(
         `${JSON.stringify({
           id: requestId,
@@ -146,7 +144,7 @@ export async function sendOrcadSidecarRequest(
           params
         })}\n`
       )
-    })
+    }
   })
 }
 
@@ -170,7 +168,8 @@ export async function openOrcadSidecarStream(
     onError: (error: Error) => void
   }
 ): Promise<OrcadSidecarStreamHandle> {
-  const socket = createConnection(await resolveTrustedSidecarEndpoint(metadata))
+  await assertTrustedSidecarTransport(metadata)
+  const socket = connectLocalRuntime(metadata, { onConnect, onData, onError, onClose })
   const requestId = randomUUID()
   const ackPrefix = `${requestId}:ack:`
   let ackCounter = 0
@@ -209,17 +208,16 @@ export async function openOrcadSidecarStream(
       close()
     }
   }
-  socket.setEncoding('utf8')
-  socket.on('error', () =>
+  function onError(): void {
     fail(sidecarTransportError('Could not connect to Electron browser sidecar.'))
-  )
-  socket.once('close', () => {
+  }
+  function onClose(): void {
     if (!closed) {
       closed = true
       resolveDone()
     }
-  })
-  socket.on('data', (chunk: string) => {
+  }
+  function onData(chunk: string): void {
     if (closed) {
       return
     }
@@ -285,13 +283,13 @@ export async function openOrcadSidecarStream(
       callbacks.onEvent(parsed.data.result)
     }
     retainedBytes = Buffer.byteLength(buffer, 'utf8')
-  })
-  socket.on('connect', () => {
+  }
+  function onConnect(): void {
     if (!closed) {
       socket.write(
         `${JSON.stringify({ id: requestId, authToken: metadata.authToken, method, stream: true, params })}\n`
       )
     }
-  })
+  }
   return { close, done, sendAck }
 }

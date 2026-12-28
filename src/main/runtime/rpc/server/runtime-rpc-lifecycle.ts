@@ -93,6 +93,23 @@ export class RuntimeRpcLifecycle {
     const activeTransports: RpcTransport[] = [socketTransport]
     const transportsMeta: RuntimeTransportMetadata[] = [{ ...transportMeta, endpoint }]
 
+    try {
+      const { transport } = await startRuntimeSocketTransport(
+        {
+          kind: 'tcp',
+          endpoint: '127.0.0.1:0',
+          keepaliveIntervalMs: options.keepaliveIntervalMs,
+          allowStreaming: isBrowserEngineSidecarLaunch()
+        },
+        host.localRequests.receive
+      )
+      activeTransports.push(transport)
+      transportsMeta.push(transport.metadata)
+    } catch (error) {
+      await socketTransport.stop().catch(() => {})
+      throw error
+    }
+
     // Per-device tokens/E2EE avoid React Native's inability to pin self-signed TLS certificates.
     if (options.enableWebSocket) {
       // Flush deferred lastSeen before replacement registry reads disk.
@@ -116,7 +133,7 @@ export class RuntimeRpcLifecycle {
           console.error('[runtime] Failed to start WebSocket transport:', error)
           host.sockets.dispose()
           if (error instanceof PinnedPortUnavailableError) {
-            await socketTransport.stop().catch(() => {})
+            await Promise.all(activeTransports.map((transport) => transport.stop().catch(() => {})))
             throw error
           }
         }

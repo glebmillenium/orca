@@ -4,7 +4,7 @@ import type {
 } from '../../../shared/remote-runtime/session-graph/runtime-session-contracts'
 import { runtimeHostConnectionState } from '../../../shared/remote-runtime/host-status/runtime-host-connection-state'
 import {
-  findTransport,
+  findLocalRuntimeTransport,
   type RuntimeMetadata
 } from '../../../shared/remote-runtime/bootstrap/runtime-bootstrap'
 import { tryReadMetadata } from '../profile/metadata'
@@ -28,7 +28,7 @@ export async function getCliStatus(
   timeoutMs = STATUS_TIMEOUT_MS
 ): Promise<RuntimeRpcSuccess<CliStatusResult>> {
   const metadata = tryReadMetadata(userDataPath, { throwOnAccessDenied: true })
-  const transport = metadata ? findTransport(metadata, 'unix', 'named-pipe') : null
+  const transport = metadata ? findLocalRuntimeTransport(metadata) : null
   if (!transport || !metadata?.authToken) {
     return await offlineStatus(userDataPath, metadata ? 'stale_bootstrap' : 'not_running')
   }
@@ -83,7 +83,7 @@ export async function getOfflineRuntimeAdmission(
   userDataPath: string
 ): Promise<OfflineRuntimeAdmission> {
   const metadata = tryReadMetadata(userDataPath)
-  const transport = metadata ? findTransport(metadata, 'unix', 'named-pipe') : null
+  const transport = metadata ? findLocalRuntimeTransport(metadata) : null
   if (!transport || !metadata?.authToken) {
     return { reachable: false, legacyPidRunning: false, pid: null }
   }
